@@ -36,6 +36,7 @@ import org.icepdf.core.pobjects.Document;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.io.InputStreamResource;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
@@ -45,6 +46,7 @@ import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
+import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.server.ResponseStatusException;
 
 import org.exoplatform.commons.exception.ObjectNotFoundException;
@@ -67,6 +69,7 @@ import io.swagger.v3.oas.annotations.responses.ApiResponses;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.annotation.PostConstruct;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 
 @RestController
 @RequestMapping("/documentspreview")
@@ -74,6 +77,8 @@ import jakarta.servlet.http.HttpServletRequest;
 public class DocumentsPreviewRest {
 
   private static final Log LOG = ExoLogger.getLogger(DocumentsPreviewRest.class);
+
+  private static final CacheControl CACHE_CONTROL = CacheControl.maxAge(Duration.ofDays(7)).cachePrivate();
 
   private static final Set<String> OFFICE_MIME_TYPES = Set.of("application/msword",
                                                                "application/ppt",
@@ -156,6 +161,7 @@ public class DocumentsPreviewRest {
     @ApiResponse(responseCode = "500", description = "Internal server error"),
     @ApiResponse(responseCode = "503", description = "Document conversion service is currently unavailable") })
   public ResponseEntity<InputStreamResource> getDocumentContent(HttpServletRequest request,
+                                                                HttpServletResponse response,
                                                                 @Parameter(description = "Document technical identifier", required = true)
                                                                 @PathVariable("id")
                                                                 String id) {
@@ -175,6 +181,9 @@ public class DocumentsPreviewRest {
     if (file == null) {
       throw new ResponseStatusException(HttpStatus.NOT_FOUND);
     }
+    if (isNotModified(file, request, response)) {
+      return null;
+    }
     InputStream content;
     String mimeType;
     String name;
@@ -187,6 +196,9 @@ public class DocumentsPreviewRest {
       } catch (IOException e) {
         LOG.warn("Error converting document '{}' to PDF", id, e);
         throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, e.getMessage());
+      } finally {
+        // the PDF is served, not the content: the content is read by the conversion, or not at all
+        closeContent(file);
       }
       mimeType = "application/pdf";
       name = FilenameUtils.removeExtension(file.getName()) + ".pdf";
@@ -195,17 +207,23 @@ public class DocumentsPreviewRest {
       mimeType = StringUtils.isBlank(file.getMimeType()) ? MediaType.APPLICATION_OCTET_STREAM_VALUE : file.getMimeType();
       name = file.getName();
     }
-    String fileName = URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
-    ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
-                                                        .contentType(MediaType.valueOf(mimeType))
-                                                        .cacheControl(CacheControl.maxAge(Duration.ofDays(7)).cachePrivate())
-                                                        .header("Content-Disposition",
-                                                                "filename=\"" + fileName + "\"; filename*=UTF-8''" + fileName);
-    Date updatedDate = file.getUpdatedDate();
-    if (updatedDate != null) {
-      builder.lastModified(updatedDate.getTime()).eTag(String.valueOf(Objects.hash(updatedDate.getTime())));
+    try {
+      String fileName = URLEncoder.encode(name, StandardCharsets.UTF_8).replace("+", "%20");
+      ResponseEntity.BodyBuilder builder = ResponseEntity.ok()
+                                                          .contentType(MediaType.valueOf(mimeType))
+                                                          .cacheControl(CACHE_CONTROL)
+                                                          .header("Content-Disposition",
+                                                                  "filename=\"" + fileName + "\"; filename*=UTF-8''" + fileName);
+      Date updatedDate = file.getUpdatedDate();
+      if (updatedDate != null) {
+        builder.lastModified(updatedDate.getTime()).eTag(getETag(updatedDate));
+      }
+      return builder.body(new InputStreamResource(content));
+    } catch (RuntimeException e) {
+      // the response that owns the stream is never built: nobody else closes it
+      closeStream(content);
+      throw e;
     }
-    return builder.body(new InputStreamResource(content));
   }
 
   @ExceptionHandler(DocumentPreviewException.class)
@@ -213,6 +231,61 @@ public class DocumentsPreviewRest {
     HttpStatus status = e.getReason() == DocumentPreviewErrorReason.CONVERSION_SERVICE_UNAVAILABLE ? HttpStatus.SERVICE_UNAVAILABLE
                                                                                                      : HttpStatus.PAYLOAD_TOO_LARGE;
     return ResponseEntity.status(status).body(Map.of("reason", e.getReason().name(), "limit", e.getLimit()));
+  }
+
+  /**
+   * Answers a conditional request whose validators are those of the
+   * document: the status (304 or 412) is set and no response is built, so
+   * the content is not served and is closed here.
+   *
+   * @param file a content
+   * @param request the request
+   * @param response the response the request is answered with
+   * @return true when the request is answered
+   */
+  private boolean isNotModified(FileContent file, HttpServletRequest request, HttpServletResponse response) {
+    Date updatedDate = file.getUpdatedDate();
+    try {
+      if (updatedDate != null
+          && new ServletWebRequest(request, response).checkNotModified(getETag(updatedDate), updatedDate.getTime())) {
+        response.setHeader(HttpHeaders.CACHE_CONTROL, CACHE_CONTROL.getHeaderValue());
+        closeContent(file);
+        return true;
+      }
+      return false;
+    } catch (RuntimeException e) {
+      closeContent(file);
+      throw e;
+    }
+  }
+
+  private String getETag(Date updatedDate) {
+    return String.valueOf(Objects.hash(updatedDate.getTime()));
+  }
+
+  /**
+   * Closes the stream of a document's content that is not served, which
+   * releases what the documents storage holds to read it.
+   *
+   * @param file a content
+   */
+  private void closeContent(FileContent file) {
+    closeStream(file.getContent());
+  }
+
+  /**
+   * Closes a stream that the response will not send.
+   *
+   * @param content a stream, that can be null
+   */
+  private void closeStream(InputStream content) {
+    if (content != null) {
+      try {
+        content.close();
+      } catch (IOException e) {
+        LOG.debug("The content of a document that is not served failed to close", e);
+      }
+    }
   }
 
   private File getOrConvertToPdf(String id, FileContent file) throws IOException {

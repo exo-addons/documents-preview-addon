@@ -6,6 +6,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -21,10 +22,13 @@ import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.artofsolving.jodconverter.office.OfficeException;
 import org.junit.jupiter.api.AfterEach;
@@ -45,6 +49,7 @@ import org.exoplatform.services.cms.jodconverter.JodConverterService;
 import io.meeds.portal.thumbnail.model.FileContent;
 
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 
 /**
  * Unit tests for {@link DocumentsPreviewRest}.
@@ -65,6 +70,8 @@ public class DocumentsPreviewRestTest {
 
   private HttpServletRequest   request;
 
+  private HttpServletResponse  servletResponse;
+
   private Map<String, String>  cacheStore;
 
   private String                previousMaxFileSize;
@@ -81,6 +88,11 @@ public class DocumentsPreviewRestTest {
     when(jodConverterService.isConnected()).thenReturn(true);
     request = mock(HttpServletRequest.class);
     when(request.getRemoteUser()).thenReturn(REMOTE_USER);
+    when(request.getMethod()).thenReturn("GET");
+    when(request.getHeaders(anyString())).thenReturn(Collections.emptyEnumeration());
+    when(request.getDateHeader(anyString())).thenReturn(-1L);
+    servletResponse = mock(HttpServletResponse.class);
+    when(servletResponse.getStatus()).thenReturn(200);
     cacheStore = new HashMap<>();
   }
 
@@ -125,6 +137,43 @@ public class DocumentsPreviewRestTest {
 
   private FileContent newFileContent(String mimeType, byte[] content, String name, Date updatedDate) {
     return new FileContent(DOCUMENT_ID, name, mimeType, new ByteArrayInputStream(content), updatedDate);
+  }
+
+  /**
+   * A content whose stream, like the one the documents storage returns, can
+   * not be read once closed, and tells when it is closed.
+   */
+  private FileContent newTrackedFileContent(String mimeType,
+                                            byte[] content,
+                                            String name,
+                                            Date updatedDate,
+                                            AtomicBoolean closed) {
+    InputStream stream = new ByteArrayInputStream(content) {
+      @Override
+      public int read() {
+        failWhenClosed();
+        return super.read();
+      }
+
+      @Override
+      public int read(byte[] buffer, int offset, int length) {
+        failWhenClosed();
+        return super.read(buffer, offset, length);
+      }
+
+      @Override
+      public void close() throws IOException {
+        closed.set(true);
+        super.close();
+      }
+
+      private void failWhenClosed() {
+        if (closed.get()) {
+          throw new IllegalStateException("Stream closed");
+        }
+      }
+    };
+    return new FileContent(DOCUMENT_ID, name, mimeType, stream, updatedDate);
   }
 
   /**
@@ -190,7 +239,7 @@ public class DocumentsPreviewRestTest {
     DocumentsPreviewRest rest = newRest();
 
     ResponseStatusException exception =
-                                       assertThrows(ResponseStatusException.class, () -> rest.getDocumentContent(request, " "));
+                                       assertThrows(ResponseStatusException.class, () -> rest.getDocumentContent(request, servletResponse, " "));
 
     assertEquals(HttpStatus.BAD_REQUEST, exception.getStatusCode());
     assertEquals("document_id_is_mandatory", exception.getReason());
@@ -201,7 +250,7 @@ public class DocumentsPreviewRestTest {
     DocumentsPreviewRest rest = newRest();
 
     ResponseStatusException exception =
-                                       assertThrows(ResponseStatusException.class, () -> rest.getDocumentContent(request, null));
+                                       assertThrows(ResponseStatusException.class, () -> rest.getDocumentContent(request, servletResponse, null));
 
     assertEquals(HttpStatus.BAD_REQUEST, exception.getStatusCode());
   }
@@ -213,7 +262,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.NOT_FOUND, exception.getStatusCode());
     assertEquals("document not found", exception.getReason());
@@ -226,7 +275,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
   }
@@ -238,7 +287,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.NOT_FOUND, exception.getStatusCode());
   }
@@ -251,7 +300,7 @@ public class DocumentsPreviewRestTest {
     FileContent fileContent = newFileContent("text/plain", content, "notes.txt", updatedDate);
     when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
 
-    ResponseEntity<?> response = rest.getDocumentContent(request, DOCUMENT_ID);
+    ResponseEntity<?> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
 
     assertEquals(HttpStatus.OK, response.getStatusCode());
     assertEquals(MediaType.TEXT_PLAIN, response.getHeaders().getContentType());
@@ -270,7 +319,7 @@ public class DocumentsPreviewRestTest {
     FileContent fileContent = newFileContent("", content, "unknown", null);
     when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
 
-    ResponseEntity<?> response = rest.getDocumentContent(request, DOCUMENT_ID);
+    ResponseEntity<?> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
 
     assertEquals(MediaType.APPLICATION_OCTET_STREAM, response.getHeaders().getContentType());
     assertEquals(-1, response.getHeaders().getLastModified());
@@ -286,7 +335,7 @@ public class DocumentsPreviewRestTest {
                                               "report.doc", updatedDate);
     when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
 
-    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, DOCUMENT_ID);
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
 
     assertEquals(HttpStatus.OK, response.getStatusCode());
     assertEquals(MediaType.APPLICATION_PDF, response.getHeaders().getContentType());
@@ -304,10 +353,265 @@ public class DocumentsPreviewRestTest {
                                               "report.doc", new Date(1_700_000_000_000L));
     when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
 
-    rest.getDocumentContent(request, DOCUMENT_ID);
-    rest.getDocumentContent(request, DOCUMENT_ID);
+    rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+    rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
 
     verify(jodConverterService, times(1)).convert(any(File.class), any(File.class), eq("pdf"));
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentOfACachedPdf() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    mockConversionTo(buildMinimalPdf(1));
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent converted = newFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                           "report.doc", updatedDate);
+    FileContent cached = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                               "report.doc", updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(converted, cached);
+
+    rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+    assertFalse(closed.get());
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertEquals(HttpStatus.OK, response.getStatusCode());
+    verify(jodConverterService, times(1)).convert(any(File.class), any(File.class), eq("pdf"));
+    assertTrue(closed.get(), "The content of a document served from the cache is never closed");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentOnceConverted() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    byte[] pdfBytes = buildMinimalPdf(1);
+    mockConversionTo(pdfBytes);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                                    "report.doc", null, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertArrayEquals(pdfBytes, readAll(response.getBody().getInputStream()));
+    assertTrue(closed.get(), "The content of a converted document is not closed");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheConversionServiceIsDisconnected() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    when(jodConverterService.isConnected()).thenReturn(false);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                                    "report.doc", null, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    assertThrows(DocumentsPreviewRest.DocumentPreviewException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertTrue(closed.get(), "The content is not closed when the conversion cannot start");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheConversionFails() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    when(jodConverterService.convert(any(File.class), any(File.class), eq("pdf"))).thenThrow(new OfficeException("boom"));
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                                    "report.doc", null, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    assertThrows(ResponseStatusException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertTrue(closed.get(), "The content is not closed when the conversion fails");
+  }
+
+  @Test
+  public void getDocumentContentShouldAnswerTheConversionErrorWhenTheContentHasNoStream() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    when(jodConverterService.isConnected()).thenReturn(false);
+    FileContent fileContent = new FileContent(DOCUMENT_ID, "report.doc", "application/msword", null, null);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    DocumentsPreviewRest.DocumentPreviewException exception =
+                                                             assertThrows(DocumentsPreviewRest.DocumentPreviewException.class,
+                                                                          () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertEquals(DocumentsPreviewRest.DocumentPreviewErrorReason.CONVERSION_SERVICE_UNAVAILABLE, exception.getReason());
+  }
+
+  @Test
+  public void getDocumentContentShouldLeaveTheContentOfANonOfficeDocumentToTheResponse() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    byte[] content = "hello world".getBytes(StandardCharsets.UTF_8);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", content, "notes.txt", null, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertFalse(closed.get(), "The content is closed before the response sends it");
+    assertArrayEquals(content, readAll(response.getBody().getInputStream()));
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenItsMimeTypeIsNotValid() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("not a mime type",
+                                                    "hello world".getBytes(StandardCharsets.UTF_8),
+                                                    "notes.txt",
+                                                    null,
+                                                    closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    assertThrows(IllegalArgumentException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertTrue(closed.get(), "The content is not closed when no response is built for it");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenItHasNoName() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain",
+                                                    "hello world".getBytes(StandardCharsets.UTF_8),
+                                                    null,
+                                                    null,
+                                                    closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+
+    assertThrows(NullPointerException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertTrue(closed.get(), "The content is not closed when no response is built for it");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheClientCopyHasTheSameETag() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", "hello world".getBytes(StandardCharsets.UTF_8), "notes.txt",
+                                                    updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    sendIfNoneMatch(updatedDate);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertNull(response, "A body is returned for a copy that is current");
+    verify(servletResponse).setStatus(HttpStatus.NOT_MODIFIED.value());
+    verify(servletResponse).setHeader("Cache-Control", "max-age=604800, private");
+    assertTrue(closed.get(), "The content is not closed when the client's copy is current");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheClientCopyIsNotOlderOnAHeadRequest() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", "hello world".getBytes(StandardCharsets.UTF_8), "notes.txt",
+                                                    updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    when(request.getMethod()).thenReturn("HEAD");
+    when(request.getDateHeader("If-Modified-Since")).thenReturn(updatedDate.getTime());
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertNull(response, "A body is returned for a copy that is current");
+    verify(servletResponse).setStatus(HttpStatus.NOT_MODIFIED.value());
+    assertTrue(closed.get(), "The content is not closed when the client's copy is current");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheClientCopyIsOfAnOtherVersion() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", "hello world".getBytes(StandardCharsets.UTF_8), "notes.txt",
+                                                    updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    when(request.getDateHeader("If-Unmodified-Since")).thenReturn(updatedDate.getTime() - 10_000L);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertNull(response, "A body is returned for a precondition that fails");
+    verify(servletResponse).setStatus(HttpStatus.PRECONDITION_FAILED.value());
+    assertTrue(closed.get(), "The content is not closed when the precondition fails");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentOfACachedPdfWhenTheClientCopyIsCurrent() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    mockConversionTo(buildMinimalPdf(1));
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent converted = newFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8), "report.doc",
+                                           updatedDate);
+    FileContent cached = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                               "report.doc", updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(converted, cached);
+    assertNotNull(rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+    sendIfNoneMatch(updatedDate);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertNull(response, "A body is returned for a copy that is current");
+    verify(servletResponse).setStatus(HttpStatus.NOT_MODIFIED.value());
+    verify(jodConverterService, times(1)).convert(any(File.class), any(File.class), eq("pdf"));
+    assertTrue(closed.get(), "The content of a document whose PDF is cached is not closed");
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentOfAnOfficeDocumentWhenTheClientCopyIsNotOlder() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    Date updatedDate = new Date(1_700_000_000_000L);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("application/msword", "doc-bytes".getBytes(StandardCharsets.UTF_8),
+                                                    "report.doc", updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    when(request.getDateHeader("If-Modified-Since")).thenReturn(updatedDate.getTime() + 5_000L);
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertNull(response, "A body is returned for a copy that is current");
+    verify(servletResponse).setStatus(HttpStatus.NOT_MODIFIED.value());
+    verify(jodConverterService, never()).convert(any(File.class), any(File.class), eq("pdf"));
+    assertTrue(closed.get(), "The content of an office document is not closed when the client's copy is current");
+  }
+
+  @Test
+  public void getDocumentContentShouldServeTheContentWhenTheClientCopyIsOutdated() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    Date updatedDate = new Date(1_700_000_000_000L);
+    byte[] content = "hello world".getBytes(StandardCharsets.UTF_8);
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", content, "notes.txt", updatedDate, closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    sendIfNoneMatch(new Date(updatedDate.getTime() - 60_000L));
+
+    ResponseEntity<InputStreamResource> response = rest.getDocumentContent(request, servletResponse, DOCUMENT_ID);
+
+    assertEquals(HttpStatus.OK, response.getStatusCode());
+    verify(servletResponse, never()).setStatus(HttpStatus.NOT_MODIFIED.value());
+    assertFalse(closed.get(), "The content is closed before the response sends it");
+    assertArrayEquals(content, readAll(response.getBody().getInputStream()));
+  }
+
+  @Test
+  public void getDocumentContentShouldCloseTheContentWhenTheRequestCannotBeChecked() throws Exception {
+    DocumentsPreviewRest rest = newRest();
+    AtomicBoolean closed = new AtomicBoolean();
+    FileContent fileContent = newTrackedFileContent("text/plain", "hello world".getBytes(StandardCharsets.UTF_8), "notes.txt",
+                                                    new Date(1_700_000_000_000L), closed);
+    when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
+    doThrow(new IllegalStateException("headers")).when(request).getHeaders(anyString());
+
+    assertThrows(IllegalStateException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+
+    assertTrue(closed.get(), "The content is not closed when the request cannot be checked");
+  }
+
+  private void sendIfNoneMatch(Date updatedDate) {
+    String eTag = "\"" + Objects.hash(updatedDate.getTime()) + "\"";
+    when(request.getHeaders("If-None-Match")).thenReturn(Collections.enumeration(List.of(eTag)));
   }
 
   @Test
@@ -320,7 +624,7 @@ public class DocumentsPreviewRestTest {
 
     DocumentsPreviewRest.DocumentPreviewException exception =
                                                              assertThrows(DocumentsPreviewRest.DocumentPreviewException.class,
-                                                                          () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                                          () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(DocumentsPreviewRest.DocumentPreviewErrorReason.MAX_FILE_SIZE_EXCEEDED, exception.getReason());
     assertEquals(0L, exception.getLimit());
@@ -344,7 +648,7 @@ public class DocumentsPreviewRestTest {
 
     DocumentsPreviewRest.DocumentPreviewException exception =
                                                              assertThrows(DocumentsPreviewRest.DocumentPreviewException.class,
-                                                                          () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                                          () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(DocumentsPreviewRest.DocumentPreviewErrorReason.MAX_PAGES_EXCEEDED, exception.getReason());
     assertEquals(1L, exception.getLimit());
@@ -366,7 +670,7 @@ public class DocumentsPreviewRestTest {
 
     DocumentsPreviewRest.DocumentPreviewException exception =
                                                              assertThrows(DocumentsPreviewRest.DocumentPreviewException.class,
-                                                                          () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                                          () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(DocumentsPreviewRest.DocumentPreviewErrorReason.CONVERSION_SERVICE_UNAVAILABLE, exception.getReason());
     assertEquals(0L, exception.getLimit());
@@ -389,7 +693,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
   }
@@ -404,7 +708,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
   }
@@ -425,7 +729,7 @@ public class DocumentsPreviewRestTest {
 
     ResponseStatusException exception =
                                        assertThrows(ResponseStatusException.class,
-                                                     () -> rest.getDocumentContent(request, DOCUMENT_ID));
+                                                     () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertEquals(HttpStatus.INTERNAL_SERVER_ERROR, exception.getStatusCode());
   }
