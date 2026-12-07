@@ -155,8 +155,10 @@ public class DocumentsPreviewRest {
   @Operation(summary = "Gets the content of a document by its identifier", method = "GET", description = "Gets the content of a document by its identifier")
   @ApiResponses(value = {
     @ApiResponse(responseCode = "200", description = "Request fulfilled"),
+    @ApiResponse(responseCode = "304", description = "The client's copy of the document is current"),
     @ApiResponse(responseCode = "400", description = "Invalid query input"),
     @ApiResponse(responseCode = "404", description = "Resource not found"),
+    @ApiResponse(responseCode = "412", description = "A precondition of the request failed"),
     @ApiResponse(responseCode = "413", description = "Document exceeds the maximum size or page count allowed for preview"),
     @ApiResponse(responseCode = "500", description = "Internal server error"),
     @ApiResponse(responseCode = "503", description = "Document conversion service is currently unavailable") })

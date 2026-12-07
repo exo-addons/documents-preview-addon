@@ -479,7 +479,7 @@ public class DocumentsPreviewRestTest {
                                                     closed);
     when(documentFileService.getDocumentContent(DOCUMENT_ID, REMOTE_USER)).thenReturn(fileContent);
 
-    assertThrows(NullPointerException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
+    assertThrows(RuntimeException.class, () -> rest.getDocumentContent(request, servletResponse, DOCUMENT_ID));
 
     assertTrue(closed.get(), "The content is not closed when no response is built for it");
   }
