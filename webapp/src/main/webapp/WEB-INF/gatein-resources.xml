@@ -47,6 +47,7 @@
     </depends>
   </module>
 
+  <!-- The vendored pdf.js files (js/pdf.min.js and js/pdf.worker.min.js, 1.6.486) carry local security patches: do not replace them with the upstream build of the same version. -->
   <module>
     <name>pdfjs</name>
     <script>
@@ -62,6 +63,7 @@
         (function() {
           window.pdfjsLib = window.pdfjsDistBuildPdf;
           window.pdfjsLib.PDFJS.workerSrc = '/documents-preview/js/pdf.worker.min.js';
+          window.pdfjsLib.PDFJS.isEvalSupported = false;
           return window.pdfjsLib;
         })();
       </adapter>

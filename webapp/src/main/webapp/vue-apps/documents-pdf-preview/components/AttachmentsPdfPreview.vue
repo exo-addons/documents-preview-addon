@@ -113,7 +113,8 @@ export default {
       this.previewErrorLimit = null;
       try {
         const source = this.isPdf ? this.attachment.downloadUrl : await this.fetchConvertedPdfUrl();
-        this.pdfDocument = await window.pdfjsLib.getDocument(source).promise;
+        // Keeps runtime compilation off in builds of the library that read this option.
+        this.pdfDocument = await window.pdfjsLib.getDocument({url: source, isEvalSupported: false}).promise;
         this.totalPages = this.pdfDocument.numPages;
         const firstPage = await this.pdfDocument.getPage(1);
         const firstViewport = firstPage.getViewport(1);
